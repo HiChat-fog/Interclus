@@ -125,3 +125,7 @@ $LLD $LLDFLAGS -T ../qemu/qemu.ld -nostdlib -o fw_pmpa.elf \
 $LLD $LLDFLAGS -T ../qemu/qemu.ld -nostdlib -o fw_fill.elf \
     fill_test.o pmp_icp.o pmp_port.o trap_pmp.o uart.o frame.o
 echo "build/fw_pmpa.elf build/fw_e37.elf build/fw_roll.elf build/fw_tamper.elf build/fw_mirror.elf build/fw_qemu.elf build/fw_load.elf build/fw_urx.elf build/fw_hot.elf build/fw_chan.elf build/fw_tele.elf build/fw_persist.elf build/fw_trust.elf build/fw_budget.elf build/fw_update.elf build/fw_fill.elf"
+$CC -c ../qemu/insn_bench.c -o insn_bench.o
+$CC -c ../core/ebpf.c -o ebpf_bench.o
+$CC -c ../core/helpers.c -o helpers_bench.o
+$LLD $LLDFLAGS -T ../qemu/smoke.ld -nostdlib -o fw_bench.elf insn_bench.o ebpf_bench.o helpers_bench.o

@@ -53,7 +53,8 @@ static void decode_insn(uint64_t e, struct ebpf_insn *d) {
 
 #define MODE_MEM 0x60
 
-static uint64_t load_le(const uint8_t *m, uint8_t size) {
+static inline __attribute__((always_inline))
+uint64_t load_le(const uint8_t *m, uint8_t size) {
     switch (size) {
     case 1: return (uint64_t)m[0];
     case 2: return (uint64_t)m[0] | ((uint64_t)m[1] << 8);
@@ -75,24 +76,30 @@ int ebpf_run(const struct ebpf_prog *p, struct ebpf_result *r) {
     uint64_t regs[11] = {0};
     uint32_t steps = 0, pc = 0;
     struct ebpf_insn in;
+    const uint32_t cnt = p->insn_cnt, max_steps = p->max_steps;
     r->fault = EBPF_OK;
     r->insns_executed = 0;
     regs[1] = (uint64_t)(uintptr_t)p->ctx;
-    if (p->insn_cnt == 0 || p->insn_cnt > EBPF_MAX_INSNS) {
+    if (cnt == 0 || cnt > EBPF_MAX_INSNS) {
         r->fault = EBPF_FAULT_PC;
         goto out;
     }
-    for (uint32_t i = 0; i < p->insn_cnt; i++) decode_insn(p->ins[i], &dec[i]);
+    for (uint32_t i = 0; i < cnt; i++) decode_insn(p->ins[i], &dec[i]);
 
     for (;;) {
         uint8_t cls, op;
-        if (pc >= p->insn_cnt) { r->fault = EBPF_FAULT_PC; break; }
-        if (++steps > p->max_steps) { r->fault = EBPF_FAULT_STEPS; break; }
+        /* insns_executed == steps at every exit except the step-cap one,
+           where the increment raced ahead of the executed count */
+        if (pc >= cnt) { r->fault = EBPF_FAULT_PC; goto out; }
+        if (++steps > max_steps) {
+            r->fault = EBPF_FAULT_STEPS;
+            r->insns_executed = steps - 1;
+            goto out;
+        }
         in = dec[pc];
-        r->insns_executed++;
         if (in.dst > 10u || in.src > 10u) {
             /* register fields are four bits; r11..r15 do not exist */
-            r->fault = EBPF_FAULT_OPCODE; break;
+            r->fault = EBPF_FAULT_OPCODE; goto out;
         }
         cls = in.opcode & 0x07;
         op  = in.opcode & 0xf0;
@@ -270,6 +277,7 @@ int ebpf_run(const struct ebpf_prog *p, struct ebpf_result *r) {
         }
     }
 out:
+    r->insns_executed = steps;
     if (r->fault != EBPF_OK) r->retval = 0;
     return r->fault == EBPF_OK ? 0 : -1;
 }
