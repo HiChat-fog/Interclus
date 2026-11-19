@@ -296,6 +296,12 @@ static IC_VFY void st_transfer(const uint64_t e, const vstate *in, vstate *out) 
         case 0x70u:
         case 0xc0u:
             if (op & 0x08u) { out->type = set_type(out->type, dst, T_WIDE); break; }
+            if (hi == 0xc0u && !is64 && vhi >= 0x80000000u) {
+                /* ARSH32 sign-extends: negative operands escape the
+                   unsigned interval domain */
+                out->type = set_type(out->type, dst, T_WIDE);
+                break;
+            }
             {
                 uint32_t sh = (uint32_t)((e >> 32) & (is64 ? 63u : 31u));
                 st_iv(out, dst, (uint64_t)lo >> sh, (uint64_t)vhi >> sh);

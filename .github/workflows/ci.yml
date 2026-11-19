@@ -11,6 +11,13 @@ jobs:
       - run: ./test_pmp
       - run: gcc -O2 -ffreestanding -o test_verifier tests/test_verifier.c core/loader.c
       - run: ./test_verifier
+      - run: gcc -O2 -o test_ledger tests/test_ledger.c core/ebpf.c
+      - run: ./test_ledger
+      - run: gcc -O2 -o test_fuzz tests/test_fuzz.c core/ebpf.c core/loader.c
+      - run: ./test_fuzz 0xC0FFEE 50000
+      - run: gcc -O2 -o test_soundness tests/test_soundness.c core/ebpf.c
+      - run: ./test_soundness
+      - run: python3 tools/soundness.py
   firmware-build:
     runs-on: ubuntu-24.04
     steps:

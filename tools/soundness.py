@@ -127,56 +127,305 @@ def insn_succ(e, pc):
     return aud_succ(e, pc)
 
 
+T_BOT, T_SCAL, T_CTX, T_WIDE = 0, 1, 2, 3
+IC_LOOP_MAX = 1 << 20
+
+
+def set_t(tw, r, t):
+    return (tw & ~(3 << (2 * r))) | (t << (2 * r))
+
+
+def get_t(tw, r):
+    return (tw >> (2 * r)) & 3
+
+
+def fresh():
+    return [0, [0] * 11, [0] * 11]
+
+
+def st_iv(st, r, lo, hi):
+    if lo > hi or hi > 0xFFFFFFFF:
+        st[0] = set_t(st[0], r, T_WIDE)
+    else:
+        st[0] = set_t(st[0], r, T_SCAL)
+        st[1][r] = lo
+        st[2][r] = hi
+
+
+def ceil_mask(hi):
+    m = 1
+    while m <= hi and m != 0:
+        m <<= 1
+    return m - 1
+
+
+def width_of(op):
+    return {0x71: 1, 0x69: 2, 0x61: 4}.get(op, 8)
+
+
+def st_transfer(e, st):
+    op = e & 0xff
+    cls = op & 7
+    dst = (e >> 8) & 0xf
+    src = (e >> 12) & 0xf
+    hi = op & 0xf0
+    out = [st[0], st[1][:], st[2][:]]
+    if cls == 1:
+        if op == 0x71:
+            st_iv(out, dst, 0, 0xFF)
+        elif op == 0x69:
+            st_iv(out, dst, 0, 0xFFFF)
+        elif op == 0x61:
+            st_iv(out, dst, 0, 0xFFFFFFFF)
+        else:
+            out[0] = set_t(out[0], dst, T_WIDE)
+        return out
+    if cls == 5 and hi == 0x80:
+        h = (e >> 32) & 0xffffffff
+        st_iv(out, 0, 0, 0 if h == 2 else 0xFFFFFFFF)
+        return out
+    if cls not in (4, 7):
+        return out
+    is64 = cls == 7
+    wide = wide_rhs = False
+    lo = vhi = rlo = rhi = 0
+    if hi == 0x80:
+        if get_t(st[0], dst) == T_SCAL and st[1][dst] == 0 and st[2][dst] == 0:
+            st_iv(out, dst, 0, 0)
+        else:
+            out[0] = set_t(out[0], dst, T_WIDE)
+        return out
+    if hi == 0xd0:
+        size = (e >> 32) & 0xffffffff
+        if get_t(st[0], dst) == T_SCAL and st[1][dst] == st[2][dst]:
+            v = st[1][dst]
+            if size == 16:
+                v = int.from_bytes(struct.pack("<H", v), "big")
+            elif size == 32:
+                v = int.from_bytes(struct.pack("<I", v), "big")
+            elif size == 64:
+                v = int.from_bytes(struct.pack("<Q", v), "big")
+            st_iv(out, dst, v, v)
+        else:
+            out[0] = set_t(out[0], dst, T_WIDE)
+        return out
+    if (op & 8) == 0:
+        imm = (e >> 32) & 0xffffffff
+        if imm >= (1 << 31):
+            wide_rhs = True
+        else:
+            rlo = rhi = imm
+    elif get_t(st[0], src) == T_SCAL:
+        rlo = st[1][src]
+        rhi = st[2][src]
+    else:
+        wide_rhs = True
+    if hi == 0xb0:
+        if wide_rhs:
+            out[0] = set_t(out[0], dst, T_WIDE)
+        else:
+            st_iv(out, dst, rlo, rhi)
+        return out
+    if get_t(st[0], dst) != T_SCAL:
+        wide = True
+    else:
+        lo = st[1][dst]
+        vhi = st[2][dst]
+    if wide or wide_rhs:
+        out[0] = set_t(out[0], dst, T_WIDE)
+        return out
+    if hi == 0x00:
+        st_iv(out, dst, lo + rlo, vhi + rhi)
+    elif hi == 0x10:
+        if lo >= rhi:
+            st_iv(out, dst, lo - rhi, vhi - rlo)
+        else:
+            out[0] = set_t(out[0], dst, T_WIDE)
+    elif hi == 0x20:
+        st_iv(out, dst, lo * rlo, vhi * rhi)
+    elif hi == 0x30:
+        if rlo == 0:
+            out[0] = set_t(out[0], dst, T_WIDE)
+        else:
+            st_iv(out, dst, lo // rhi, vhi // rlo)
+    elif hi == 0x90:
+        if rlo == 0:
+            out[0] = set_t(out[0], dst, T_WIDE)
+        else:
+            m = rhi - 1
+            st_iv(out, dst, 0, vhi if vhi < m else m)
+    elif hi == 0x40:
+        st_iv(out, dst, max(lo, rlo), ceil_mask(max(vhi, rhi)))
+    elif hi == 0x50:
+        st_iv(out, dst, 0, vhi if vhi < rhi else rhi)
+    elif hi == 0xa0:
+        st_iv(out, dst, 0, ceil_mask(max(vhi, rhi)))
+    elif hi == 0x60:
+        if op & 8:
+            out[0] = set_t(out[0], dst, T_WIDE)
+        else:
+            sh = (e >> 32) & (63 if is64 else 31)
+            st_iv(out, dst, lo << sh, vhi << sh)
+    elif hi in (0x70, 0xc0):
+        if op & 8:
+            out[0] = set_t(out[0], dst, T_WIDE)
+        elif hi == 0xc0 and not is64 and vhi >= 0x80000000:
+            out[0] = set_t(out[0], dst, T_WIDE)
+        else:
+            sh = (e >> 32) & (63 if is64 else 31)
+            st_iv(out, dst, lo >> sh, vhi >> sh)
+    else:
+        out[0] = set_t(out[0], dst, T_WIDE)
+    return out
+
+
+def merge_into(dst, src, widen):
+    ch = False
+    tw = dst[0]
+    for r in range(11):
+        ta = get_t(dst[0], r)
+        tb = get_t(src[0], r)
+        if ta == tb:
+            tj = ta
+        elif ta == T_BOT or tb == T_BOT:
+            tj = T_BOT
+        else:
+            tj = T_WIDE
+        if tj != ta:
+            tw = set_t(tw, r, tj)
+            ch = True
+            if tj == T_SCAL:
+                dst[1][r] = src[1][r]
+                dst[2][r] = src[2][r]
+            else:
+                dst[1][r] = 0
+                dst[2][r] = 0
+        elif tj == T_SCAL:
+            nl = min(dst[1][r], src[1][r])
+            nh = max(dst[2][r], src[2][r])
+            if widen:
+                if nl < dst[1][r]:
+                    nl = 0
+                if nh > dst[2][r]:
+                    nh = 0xFFFFFFFF
+            if nl != dst[1][r] or nh != dst[2][r]:
+                dst[1][r] = nl
+                dst[2][r] = nh
+                ch = True
+    dst[0] = tw
+    return ch
+
+
+def loop_bounded(ins, head, tail):
+    if head == 0 or tail <= head:
+        return False
+    s = fresh()
+    s[0] = set_t(0, 1, T_CTX)
+    for pc in range(head):
+        ss = insn_succ(ins[pc], pc)
+        if len(ss) != 1 or ss[0] != pc + 1:
+            return False
+        s = st_transfer(ins[pc], s)
+    e = ins[head]
+    op = e & 0xff
+    hi = op & 0xf0
+    r = (e >> 8) & 0xf
+    K = s32((e >> 32) & 0xffffffff)
+    if (op & 7) != 5 or (op & 8) or K < 0:
+        return False
+    if hi not in (0x10, 0xa0, 0xb0):
+        return False
+    ss = insn_succ(ins[head], head)
+    if len(ss) != 2:
+        return False
+    if ss[0] != head + 1 or ss[1] <= tail:
+        return False
+    for pc in range(head + 1, tail + 1):
+        ss = insn_succ(ins[pc], pc)
+        want = head if pc == tail else pc + 1
+        if len(ss) != 1 or ss[0] != want:
+            return False
+    writes = 0
+    step = 0
+    for pc in range(head, tail + 1):
+        x = ins[pc]
+        if not (insn_writes(x) & (1 << r)):
+            continue
+        writes += 1
+        xo = x & 0xff
+        imm = (x >> 32) & 0xffffffff
+        if ((xo & 7) == 7 and (xo & 0xf0) == 0x10 and (xo & 8) == 0
+                and ((x >> 8) & 0xf) == r and s32(imm) > 0):
+            step = imm
+        else:
+            return False
+    if writes != 1 or step == 0:
+        return False
+    if get_t(s[0], r) != T_SCAL:
+        return False
+    hi_r = s[2][r]
+    lo_r = s[1][r]
+    if hi == 0x10:
+        if lo_r != hi_r or hi_r < K or ((hi_r - K) % step) != 0:
+            return False
+        iters = (hi_r - K) // step + 1
+    elif hi == 0xa0:
+        if K == 0:
+            return False
+        iters = (hi_r - K) // step + 1 if hi_r >= K else 1
+    else:
+        iters = (hi_r - K) // step + 1 if hi_r > K else 1
+    return iters <= IC_LOOP_MAX
+
+
 def check_regs(ins):
     cnt = len(ins)
-    TOP = 0xFFFFFFFF
-    BOT, SCAL, CTX = 0, 1, 2
-    in_m = [TOP] * cnt
-    pending = [1] * cnt
-    in_m[0] = CTX << 2          # entry: r1 = ctx, every other register BOTTOM
-
-    def set_t(st, r, t):
-        return (st & ~(3 << (2 * r))) | (t << (2 * r))
-
-    def get_t(st, r):
-        return (st >> (2 * r)) & 3
-
+    st = [fresh() for _ in range(cnt)]
+    pend = [0] * cnt
+    seen = [0] * cnt
+    st[0][0] = set_t(0, 1, T_CTX)
+    seen[0] = 1
+    pend[0] = 1
     while True:
-        pc = next((i for i in range(cnt) if pending[i]), None)
+        pc = next((i for i in range(cnt) if pend[i]), None)
         if pc is None:
-            return OK
-        pending[pc] = 0
+            break
+        pend[pc] = 0
         e = ins[pc]
         op = e & 0xff
         cls = op & 7
         hi = op & 0xf0
-        st = in_m[pc]
+        reads = insn_reads(e)
         for r in range(11):
-            if not (insn_reads(e) >> r) & 1:
+            if not (reads >> r) & 1:
                 continue
-            t = get_t(st, r)
-            if t == BOT:
+            t = get_t(st[pc][0], r)
+            if t == T_BOT:
                 return VALIDATE
-            if cls == 1 and t != CTX:
+            if cls == 1 and t != T_CTX:
                 return VALIDATE
-            if cls in (4, 7) and t == CTX:
+            if cls in (4, 7) and t == T_CTX:
                 return VALIDATE
         if cls in (4, 7) and hi in (0x30, 0x90) and not (op & 8) \
-                and (e >> 32) == 0:
+                and ((e >> 32) & 0xffffffff) == 0:
             return VALIDATE
-        out = st
-        for r in range(11):
-            if (insn_writes(e) >> r) & 1:
-                out = set_t(out, r, SCAL)
-        if cls in (5, 6) and hi == 0x80:
-            out = set_t(out, 0, SCAL)
+        out = st_transfer(e, st[pc])
         for s in insn_succ(e, pc):
             if s >= cnt:
                 return VALIDATE
-            merged = in_m[s] & out
-            if merged != in_m[s]:
-                in_m[s] = merged
-                pending[s] = 1
+            if not seen[s]:
+                st[s] = [out[0], out[1][:], out[2][:]]
+                seen[s] = 1
+                ch = True
+            else:
+                ch = merge_into(st[s], out, 1 if s <= pc else 0)
+            if ch:
+                pend[s] = 1
+    for pc in range(cnt):
+        for s in insn_succ(ins[pc], pc):
+            if s <= pc and not loop_bounded(ins, s, pc):
+                return VALIDATE
+    return OK
 
 
 def ic_program_check(ins):
@@ -279,12 +528,12 @@ def interp(ins, ctx, base, map_, max_steps=64):
             elif hi == 0x20:
                 v = (v * arg) & M
             elif hi == 0x30:
-                if arg == 0:
+                if (arg if is64 else arg & 0xffffffff) == 0:
                     fault = 5
                     break
                 v = v // arg if is64 else (v & 0xffffffff) // (arg & 0xffffffff)
             elif hi == 0x90:
-                if arg == 0:
+                if (arg if is64 else arg & 0xffffffff) == 0:
                     fault = 5
                     break
                 v = v % arg if is64 else (v & 0xffffffff) % (arg & 0xffffffff)
@@ -493,7 +742,7 @@ ADV = [
     ("div imm0", [E(0xb7,0,0,0,9), E(0x37,0,0,0,0)], 2, False),
     ("mod imm0", [E(0xb7,0,0,0,9), E(0x97,0,0,0,0)], 2, False),
     ("fp write", [E(0xb7,0,0,0,1), E(0xb7,10,0,0,2), E(0x95,0,0,0,0)], 3, True),
-    ("self loop", [E(0xb7,0,0,0,0), E(0x05,0,0,-1,0), E(0x95,0,0,0,0)], 3, True),
+    ("self loop", [E(0xb7,0,0,0,0), E(0x05,0,0,-1,0), E(0x95,0,0,0,0)], 3, False),
     ("call 3", [E(0x85,0,0,0,3)], 1, False),
     ("call 0", [E(0x85,0,0,0,0)], 1, False),
     ("call 2 store", [E(0xb7,2,0,0,7), E(0x85,0,0,0,2), E(0x95,0,0,0,0)],
@@ -514,7 +763,7 @@ ADV = [
     ("ldxdw small ctx", [E(0x79,0,1,0,0), E(0x95,0,0,0,0)], 2, True),
     ("ldxdw big ctx", [E(0x79,0,1,0,0), E(0x95,0,0,0,0)], 2, True),
     ("fallthrough escape", [E(0xb7,0,0,0,1), E(0x15,0,0,-1,0)], 2, False),
-    ("backward ja loop", [E(0xb7,0,0,0,1), E(0x05,0,0,-1,0)], 2, True),
+    ("backward ja loop", [E(0xb7,0,0,0,1), E(0x05,0,0,-1,0)], 2, False),
     ("ldxw exit A", [E(0x61,0,1,0,0), E(0x95,0,0,0,0)], 2, True),
 ]
 

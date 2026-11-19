@@ -116,12 +116,16 @@ int ebpf_run(const struct ebpf_prog *p, struct ebpf_result *r) {
             case ALU_SUB: v -= arg; break;
             case ALU_MUL: v *= arg; break;
             case ALU_DIV:
-                if (arg == 0) { r->fault = EBPF_FAULT_DIV0; goto out; }
+                if ((is64 ? arg : (uint64_t)(uint32_t)arg) == 0) {
+                    r->fault = EBPF_FAULT_DIV0; goto out;
+                }
                 if (is64) v /= arg;
                 else v = (uint32_t)v / (uint32_t)arg;
                 break;
             case ALU_MOD:
-                if (arg == 0) { r->fault = EBPF_FAULT_DIV0; goto out; }
+                if ((is64 ? arg : (uint64_t)(uint32_t)arg) == 0) {
+                    r->fault = EBPF_FAULT_DIV0; goto out;
+                }
                 if (is64) v %= arg;
                 else v = (uint32_t)v % (uint32_t)arg;
                 break;
