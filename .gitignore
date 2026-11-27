@@ -24,3 +24,6 @@ docs/images/
 
 # local todo (not published)
 docs/TODO.md
+
+# vendored lesc snapshot (local only, see host/lesc/VENDOR.md)
+/lesc/

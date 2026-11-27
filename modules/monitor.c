@@ -28,7 +28,7 @@ static void native_filter(const ic_unit_ctx *c) {
     }
 }
 
-void monitor_main(const ic_unit_ctx *c) {
+void monitor_run(const ic_unit_ctx *c) {
     struct ebpf_prog prog = { 0 };
     struct ebpf_result r;
     uint32_t i;
@@ -85,6 +85,10 @@ void monitor_main(const ic_unit_ctx *c) {
         }
         break;
     }
+}
+
+void monitor_main(const ic_unit_ctx *c) {
+    monitor_run(c);
     ic_unit_yield();
     for (;;) { __asm__ volatile ("wfi"); }
 }
